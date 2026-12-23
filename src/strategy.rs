@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Result, ensure};
 use nautilus_common::{
     actor::{DataActor, DataActorNative},
@@ -7,6 +9,7 @@ use nautilus_common::{
 use nautilus_core::DurationNanos;
 use nautilus_model::{
     accounts::{Account, AccountAny},
+    data::{FundingRateUpdate, QuoteTick},
     enums::{BookType, OrderSide},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     instruments::Instrument,
@@ -24,7 +27,9 @@ use crate::{
     opportunity::{self, Market, Plan, SECOND},
 };
 
-const TIMER: &str = "funding-cycle";
+const CHASE_TIMER: &str = "funding-chase";
+const HOLDING_TIMER: &str = "funding-holding";
+const SCAN_INTERVAL_NS: u64 = 500_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -32,6 +37,35 @@ enum Phase {
     FinishingEntry,
     Holding,
     Closing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CycleTimer {
+    Chase,
+    Holding,
+}
+
+impl CycleTimer {
+    fn for_phase(phase: Phase) -> Self {
+        match phase {
+            Phase::Entering | Phase::FinishingEntry | Phase::Closing => Self::Chase,
+            Phase::Holding => Self::Holding,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Chase => CHASE_TIMER,
+            Self::Holding => HOLDING_TIMER,
+        }
+    }
+
+    fn interval_ms(self) -> u64 {
+        match self {
+            Self::Chase => 500,
+            Self::Holding => 1_000,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,18 +93,29 @@ pub struct FundingStrategy {
     accounts: [AccountId; 2],
     cycle: Option<Cycle>,
     scan_after: Vec<u64>,
+    next_scan_at: Vec<u64>,
+    pair_by_instrument: HashMap<InstrumentId, usize>,
 }
 
 nautilus_strategy!(FundingStrategy);
 
 impl FundingStrategy {
     pub fn new(config: Config, accounts: [AccountId; 2]) -> Result<Self> {
+        let pair_by_instrument = config
+            .pairs
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(index, pair)| Self::ids(pair).map(|id| (id, index)))
+            .collect();
         Ok(Self {
             core: StrategyCore::new_checked(StrategyConfig {
                 strategy_id: Some(StrategyId::from("FUNDING-001")),
                 ..Default::default()
             })?,
             scan_after: vec![0; config.pairs.len()],
+            next_scan_at: vec![0; config.pairs.len()],
+            pair_by_instrument,
             config,
             accounts,
             cycle: None,
@@ -188,52 +233,113 @@ impl FundingStrategy {
         })
     }
 
-    fn find_plan(&self, now: u64) -> Option<Cycle> {
+    fn find_plan(&self, now: u64, trigger_pair: usize) -> Option<Cycle> {
         let cache = self.cache_ref();
         let balances = [
             Self::free_balance(&cache, &self.accounts[0])?,
             Self::free_balance(&cache, &self.accounts[1])?,
         ];
         let portfolio = self.portfolio();
-        let winner = self
-            .config
-            .pairs
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(index, pair)| {
-                let ids = Self::ids(pair);
-                if now < self.scan_after[index]
-                    || ids.iter().enumerate().any(|(i, id)| {
-                        portfolio.net_position(id) != Decimal::ZERO
-                            || !cache
-                                .orders_open_refs(
-                                    None,
-                                    Some(id),
-                                    None,
-                                    Some(&self.accounts[i]),
-                                    None,
-                                )
-                                .is_empty()
-                            || !cache
-                                .orders_inflight_refs(None, Some(id), None, None, None)
-                                .is_empty()
-                    })
-                {
-                    return None;
-                }
-                let markets = self.markets(&cache, pair, now)?;
-                let plan = opportunity::best_plan(&markets, balances, &self.config, now)?;
-                Some((index, ids, plan))
-            })
-            .max_by_key(|(_, _, plan)| plan.edge);
+        let evaluate = |index: usize| {
+            let pair = self.config.pairs[index];
+            let ids = Self::ids(pair);
+            if now < self.scan_after[index]
+                || ids.iter().enumerate().any(|(i, id)| {
+                    portfolio.net_position(id) != Decimal::ZERO
+                        || !cache
+                            .orders_open_refs(None, Some(id), None, Some(&self.accounts[i]), None)
+                            .is_empty()
+                        || !cache
+                            .orders_inflight_refs(None, Some(id), None, None, None)
+                            .is_empty()
+                })
+            {
+                return None;
+            }
+            let markets = self.markets(&cache, pair, now)?;
+            let plan = opportunity::best_plan(&markets, balances, &self.config, now)?;
+            Some((index, ids, plan))
+        };
+
+        // Most market updates only need to check the affected pair. Once one qualifies,
+        // compare all ready candidates to preserve the best-edge selection.
+        let trigger = evaluate(trigger_pair)?;
+        let (pair, ids, plan) = (0..self.config.pairs.len())
+            .filter(|&index| index != trigger_pair)
+            .filter_map(evaluate)
+            .chain(std::iter::once(trigger))
+            .max_by_key(|(index, _, plan)| (plan.edge, *index))?;
         drop(cache);
-        winner.map(|(pair, ids, plan)| Cycle {
+        Some(Cycle {
             pair,
             plan,
             realized_at_start: self.realized(&ids),
             phase: Phase::Entering,
         })
+    }
+
+    fn sync_timer(&self, active: Option<CycleTimer>) -> Result<()> {
+        let clock = self.clock();
+        if let Some(timer) = active
+            && clock.next_time_ns(timer.name()).is_none()
+        {
+            // Keep the previous timer until the new one has registered.
+            clock.set_timer_ns(
+                timer.name(),
+                DurationNanos::from_millis(timer.interval_ms()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        for timer in [CycleTimer::Chase, CycleTimer::Holding] {
+            if Some(timer) != active && clock.next_time_ns(timer.name()).is_some() {
+                clock.cancel_timer(timer.name());
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_on_market_update(&mut self, instrument_id: InstrumentId) -> Result<()> {
+        if self.cycle.is_some() {
+            return Ok(());
+        }
+        let Some(&pair) = self.pair_by_instrument.get(&instrument_id) else {
+            return Ok(());
+        };
+        let now = self.clock().timestamp_ns().as_u64();
+        if now < self.next_scan_at[pair].max(self.scan_after[pair]) {
+            return Ok(());
+        }
+        self.next_scan_at[pair] = now.saturating_add(SCAN_INTERVAL_NS);
+
+        let Some(cycle) = self.find_plan(now, pair) else {
+            return Ok(());
+        };
+        self.sync_timer(Some(CycleTimer::Chase))?;
+        self.cycle = Some(cycle);
+        log::info!(
+            "{:?}: long venue index {}, target {}, epsilon {}, estimated edge {} USDT",
+            self.config.pairs[cycle.pair],
+            cycle.plan.long,
+            cycle.plan.target,
+            cycle.plan.epsilon,
+            cycle.plan.edge,
+        );
+        self.advance_and_sync(cycle, now)
+    }
+
+    fn advance_and_sync(&mut self, cycle: Cycle, now: u64) -> Result<()> {
+        let result = self.advance(cycle, now);
+        let next = self.cycle.map(|cycle| CycleTimer::for_phase(cycle.phase));
+        let timer_result = if next == Some(CycleTimer::for_phase(cycle.phase)) {
+            Ok(())
+        } else {
+            self.sync_timer(next)
+        };
+        result.and(timer_result)
     }
 
     fn working_order(&self, id: &InstrumentId) -> Result<Option<WorkingOrder>> {
@@ -588,44 +694,35 @@ impl DataActor for FundingStrategy {
                 self.subscribe_funding_rates(id, None, None);
             }
         }
-        self.clock().set_timer_ns(
-            TIMER,
-            DurationNanos::from_millis(500),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
         Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> Result<()> {
+        self.scan_on_market_update(quote.instrument_id)
+    }
+
+    fn on_funding_rate(&mut self, rate: &FundingRateUpdate) -> Result<()> {
+        self.scan_on_market_update(rate.instrument_id)
     }
 
     fn on_time_event(&mut self, event: &TimeEvent) -> Result<()> {
-        if event.name.as_str() != TIMER {
+        if !matches!(event.name.as_str(), CHASE_TIMER | HOLDING_TIMER) {
             return Ok(());
         }
+        let Some(cycle) = self.cycle else {
+            return self.sync_timer(None);
+        };
+        let timer = CycleTimer::for_phase(cycle.phase);
+        if event.name.as_str() != timer.name() {
+            // Ignore already queued events from a canceled timer.
+            return self.sync_timer(Some(timer));
+        }
         let now = self.clock().timestamp_ns().as_u64();
-        if self.cycle.is_none() {
-            self.cycle = self.find_plan(now);
-            if let Some(cycle) = self.cycle {
-                log::info!(
-                    "{:?}: long venue index {}, target {}, epsilon {}, estimated edge {} USDT",
-                    self.config.pairs[cycle.pair],
-                    cycle.plan.long,
-                    cycle.plan.target,
-                    cycle.plan.epsilon,
-                    cycle.plan.edge,
-                );
-            }
-        }
-        if let Some(cycle) = self.cycle {
-            self.advance(cycle, now)?;
-        }
-        Ok(())
+        self.advance_and_sync(cycle, now)
     }
 
     fn on_stop(&mut self) -> Result<()> {
-        self.clock().cancel_timer(TIMER);
+        self.sync_timer(None)?;
         if let Some(cycle) = self.cycle {
             self.clear_orders(&Self::ids(self.config.pairs[cycle.pair]), false)?;
             log::warn!(
@@ -646,8 +743,18 @@ fn exit_budget(own: Decimal, other: Decimal, epsilon: Decimal) -> Decimal {
 
 #[cfg(test)]
 mod tests {
-    use super::{entry_budget, exit_budget};
+    use super::{CycleTimer, Phase, entry_budget, exit_budget};
     use rust_decimal::Decimal;
+
+    #[test]
+    fn execution_phases_chase_and_holding_uses_its_own_timer() {
+        for phase in [Phase::Entering, Phase::FinishingEntry, Phase::Closing] {
+            assert_eq!(CycleTimer::for_phase(phase), CycleTimer::Chase);
+            assert_eq!(CycleTimer::for_phase(phase).interval_ms(), 500);
+        }
+        assert_eq!(CycleTimer::for_phase(Phase::Holding), CycleTimer::Holding);
+        assert_eq!(CycleTimer::for_phase(Phase::Holding).interval_ms(), 1_000);
+    }
 
     #[test]
     fn independent_fills_do_not_exceed_the_position_gap() {
