@@ -1,0 +1,27 @@
+leverage = 5
+margin_cap_usdt = "100"
+free_margin_pct = "20"
+epsilon_usdt = "10"
+
+# Illustrative thresholds. Use the actual maker fees for the DEMO accounts.
+binance_maker_fee_bps = "2"
+bybit_maker_fee_bps = "2"
+min_edge_usdt = "0.10"
+stop_loss_usdt = "3"
+max_maintenance_margin_pct = "70"
+take_profit_usdt = "2"
+adverse_funding_bps = "0.5"
+adverse_basis_bps = "1"
+
+entry_budget_secs = 45
+settlement_buffer_secs = 15
+quotes_max_age_ms = 3000
+funding_max_age_secs = 300
+
+[[pairs]]
+binance = "SOLUSDT-PERP.BINANCE"
+bybit = "SOLUSDT-LINEAR.BYBIT"
+# Optional when the venue feed omits its current interval.
+# Set a verified interval only if evaluating exits beyond that venue's next event.
+# binance_funding_interval_minutes = 480
+# bybit_funding_interval_minutes = 480

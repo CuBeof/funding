@@ -1,0 +1,22 @@
+[package]
+name = "funding"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[dependencies]
+anyhow = "1"
+dotenvy = "0.15"
+log = "0.4"
+nautilus-binance = "=0.70.0"
+nautilus-bybit = "=0.70.0"
+nautilus-common = "=0.70.0"
+nautilus-core = "=0.70.0"
+nautilus-live = "=0.70.0"
+nautilus-model = "=0.70.0"
+nautilus-trading = "=0.70.0"
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+toml = "1"
